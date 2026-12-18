@@ -1,3 +1,4 @@
+/* eslint-disable no-console */
 const {app, BrowserWindow, nativeImage, dialog} = require('electron');
 const electron = require('electron');
 
@@ -7,9 +8,17 @@ const {execFile} = require('child_process');
 const fs = require('fs');
 const compareVersions = require('compare-versions');
 const del = require('del');
+const WebSocket = require('ws');
 
 const OpenBlockLink = require('openblock-link');
 const OpenblockResourceServer = require('openblock-resource');
+const {
+    ensureExternalResources,
+    reinstallExternalResources,
+    checkExternalResourcesUpdate,
+    upgradeExternalResources
+} = require('./external-resources');
+const LinkResources = require('./link-resources');
 const ProgressBar = require('electron-progressbar');
 
 const formatMessage = require('format-message');
@@ -30,6 +39,8 @@ let locale = osLocale.sync();
 let resourceServer;
 let resourcePath;
 let dataPath;
+let linkResources;
+let userResourcesPath;
 let makeTrayMenu = () => {};
 
 const showOperationFailedMessageBox = err => {
@@ -56,104 +67,115 @@ const handleClickLanguage = l => {
 };
 
 
-const checkUpdate = (alertLatest = true) => {
-    resourceServer.checkUpdate(locale)
-        .then(info => {
-            appTray.setContextMenu(Menu.buildFromTemplate(makeTrayMenu(locale, false)));
-            if (info) {
-                const rev = dialog.showMessageBoxSync({
-                    type: 'question',
-                    buttons: [
-                        formatMessage({
-                            id: 'index.messageBox.upgradeLater',
-                            default: 'Upgrade later',
-                            description: 'Label in bottom to upgrade later'
-                        }),
-                        formatMessage({
-                            id: 'index.messageBox.upgradeAndRestart',
-                            default: 'Upgrade and restart',
-                            description: 'Label in bottom to upgrade and restart'
-                        })
-                    ],
-                    defaultId: 1,
-                    message: `${formatMessage({
-                        id: 'index.messageBox.newExternalResource',
-                        default: 'New external resource version detected',
-                        description: 'Label for new external resource version detected'
-                    })} : ${info.version}`,
-                    // Use 100 spaces to prevent the message box from being collapsed
-                    // under windows, making the message box very ugly.
-                    detail: `${' '.repeat(100)}\n${info.describe}`
-                });
-                if (rev === 1) {
-                    const progressBarPhase = {
-                        idle: 0,
-                        downloading: 10,
-                        extracting: 80,
-                        covering: 90
-                    };
+const formatSize = bytes => `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
 
-                    const progressBar = new ProgressBar({
-                        indeterminate: false,
-                        title: formatMessage({
-                            id: 'index.messageBox.upgrading',
-                            default: 'Upgrading',
-                            description: 'Tile for upgrade progress bar message box'
-                        }),
-                        detail: formatMessage({
-                            id: 'index.messageBox.upgradingTip',
-                            default: 'The upgrade is in progress, please do not close me, ' +
-                                'the program will automatically restart after the upgrade is completed.',
-                            description: 'Tips during the upgrade process'
-                        })
-                    });
+/**
+ * Download and install the accepted updates, then restart.
+ * Tools and firmware are downloaded first: until they are complete nothing in use is changed,
+ * so cancelling is safe. External resources, the smallest, are replaced last.
+ * @param {?object} externalUpdate - update from checkExternalResourcesUpdate, or null.
+ * @param {Array} linkUpdates - updates from linkResources.checkForUpdates.
+ */
+const installUpdates = (externalUpdate, linkUpdates) => {
+    let cancelled = false;
+    const total = linkUpdates.reduce((sum, u) => sum + u.size, 0) + (externalUpdate ? externalUpdate.size : 0);
+    const progressBar = new ProgressBar({
+        indeterminate: false,
+        maxValue: 100,
+        title: formatMessage({
+            id: 'index.messageBox.upgrading',
+            default: 'Upgrading',
+            description: 'Tile for upgrade progress bar message box'
+        }),
+        text: formatMessage({
+            id: 'index.messageBox.downloading',
+            default: 'Downloading',
+            description: 'Prompt for in downloading porgress'
+        }),
+        detail: formatMessage({
+            id: 'index.messageBox.updatesUpgradingTip',
+            default: 'Downloading the updates. Blockzie Link keeps working meanwhile ' +
+                'and will restart when the download is complete.',
+            description: 'Tips while updates are downloaded'
+        }),
+        browserWindow: {closable: true}
+    });
+    progressBar.on('aborted', () => {
+        cancelled = true;
+    });
 
-                    let downloadInterval;
+    const show = (label, phase, received) => {
+        if (cancelled || progressBar.isCompleted()) return;
+        progressBar.value = Math.min(total ? Math.floor((received / total) * 100) : 0, 99);
+        progressBar.detail = phase === 'downloading' ?
+            `${label}: ${formatSize(received)} / ${formatSize(total)}` :
+            `${label}: ${formatMessage({
+                id: 'index.messageBox.extracting',
+                default: 'Extracting',
+                description: 'Prompt while downloaded files are extracted'
+            })}...`;
+    };
 
-                    progressBar.on('aborted', () => {
-                        clearInterval(downloadInterval);
-                    });
+    let received = 0;
+    const isCancelled = () => cancelled;
+    const downloadLink = linkUpdates.length && linkResources ?
+        linkResources.download(linkUpdates, state => {
+            received = state.received;
+            show(state.label, state.phase, state.received);
+        }, isCancelled) :
+        Promise.resolve();
 
-                    resourceServer.upgrade(state => {
-                        if (state.phase === 'downloading') {
-                            if (progressBar) {
-                                progressBar.value = progressBarPhase.downloading;
-                                progressBar.text = formatMessage({
-                                    id: 'index.messageBox.downloading',
-                                    default: 'Downloading',
-                                    description: 'Prompt for in downloading porgress'
-                                });
+    downloadLink
+        .then(() => {
+            if (!externalUpdate) return;
+            const start = linkUpdates.reduce((sum, u) => sum + u.size, 0);
+            received = start;
+            return upgradeExternalResources(userResourcesPath, externalUpdate,
+                state => show(externalUpdate.label, state.phase, received),
+                bytes => {
+                    received = start + bytes;
+                    show(externalUpdate.label, 'downloading', received);
+                },
+                isCancelled);
+        })
+        .then(() => {
+            if (!progressBar.isCompleted()) progressBar.setCompleted();
+            app.relaunch();
+            app.exit();
+        })
+        .catch(err => {
+            if (!progressBar.isCompleted()) progressBar.close();
+            if (!err.cancelled) showOperationFailedMessageBox(String(err.message || err));
+        });
+};
 
-                                downloadInterval = setInterval(() => {
-                                    if (progressBar.value < (progressBarPhase.extracting - 1)) {
-                                        progressBar.value += 1;
-                                    }
-                                }, 2000);
-                            }
-                        } else if (progressBar) {
-                            clearInterval(downloadInterval);
+/**
+ * Check external resources, tools and firmware together and offer every update in one popup.
+ * @param {boolean} manual - true when the user asked for the check.
+ * @returns {Promise} resolves when the check (not the download) is over.
+ */
+const checkUpdates = manual => {
+    // External resources cannot be checked when their files could not be prepared at startup.
+    const externalCheck = resourceServer && userResourcesPath ?
+        checkExternalResourcesUpdate(userResourcesPath)
+            .then(update => ({update, error: null}))
+            .catch(err => ({update: null, error: `External resources: ${err.message || err}`})) :
+        Promise.resolve({update: null, error: null});
+    const linkCheck = linkResources ?
+        linkResources.checkForUpdates()
+            .catch(err => ({updates: [], errors: [`Tools/firmware: ${err.message || err}`]})) :
+        Promise.resolve({updates: [], errors: []});
 
-                            progressBar.value = progressBarPhase.covering;
-                            progressBar.text = formatMessage({
-                                id: 'index.messageBox.covering',
-                                default: 'Covering',
-                                description: 'Prompt for in covering porgress'
-                            });
-                        }
-                    })
-                        .then(() => {
-                            if (progressBar) {
+    return Promise.all([externalCheck, linkCheck]).then(([external, link]) => {
+        const errors = (external.error ? [external.error] : []).concat(link.errors);
+        if (errors.length) {
+            console.warn(`Update check failed: ${errors.join('; ')}`);
+            if (manual) showOperationFailedMessageBox(errors.join('\n'));
+        }
 
-                                progressBar.setCompleted();
-                            }
-                            app.relaunch();
-                            app.exit();
-                        })
-                        .catch(err => {
-                            showOperationFailedMessageBox(err);
-                        });
-                }
-            } else if (alertLatest) {
+        const updates = (external.update ? [external.update] : []).concat(link.updates);
+        if (updates.length === 0) {
+            if (manual && errors.length === 0) {
                 dialog.showMessageBox({
                     type: 'info',
                     buttons: ['Ok'],
@@ -163,21 +185,51 @@ const checkUpdate = (alertLatest = true) => {
                         description: 'Prompt for already latest'
                     }),
                     detail: formatMessage({
-                        id: 'index.messageBox.alreadyLatestTips',
-                        default: 'External source is already latest.',
-                        description: 'Prompt for external source is already latest'
+                        id: 'index.messageBox.allAlreadyLatestTips',
+                        default: 'External resources, tools and firmware are already latest.',
+                        description: 'Prompt for everything is already latest'
                     })
                 });
             }
-        })
-        .catch(err => {
-            showOperationFailedMessageBox(err);
+            return;
+        }
+
+        const lines = updates.map(u =>
+            `${u.label}: ${u.current || '?'} → ${u.latest} (${formatSize(u.size)})`);
+        const notes = updates.filter(u => u.notes.trim())
+            .map(u => `\n${u.label} ${u.latest}:\n${u.notes.trim()}`);
+        const rev = dialog.showMessageBoxSync({
+            type: 'question',
+            buttons: [
+                formatMessage({
+                    id: 'index.messageBox.upgradeLater',
+                    default: 'Upgrade later',
+                    description: 'Label in bottom to upgrade later'
+                }),
+                formatMessage({
+                    id: 'index.messageBox.upgradeAndRestart',
+                    default: 'Upgrade and restart',
+                    description: 'Label in bottom to upgrade and restart'
+                })
+            ],
+            defaultId: 1,
+            message: formatMessage({
+                id: 'index.messageBox.newVersionDetected',
+                default: 'New version detected',
+                description: 'Label for new external resources, tools or firmware detected'
+            }),
+            // Use 100 spaces to prevent the message box from being collapsed under windows.
+            detail: `${' '.repeat(100)}\n${lines.join('\n')}\n${notes.join('\n')}`
         });
+        if (rev === 1) installUpdates(external.update, link.updates);
+    });
 };
 
 const handleClickCheckUpdate = () => {
     appTray.setContextMenu(Menu.buildFromTemplate(makeTrayMenu(locale, true)));
-    checkUpdate();
+    checkUpdates(true).then(() => {
+        appTray.setContextMenu(Menu.buildFromTemplate(makeTrayMenu(locale, false)));
+    });
 };
 
 makeTrayMenu = (l, checkingUpdate = false) => [
@@ -240,7 +292,7 @@ makeTrayMenu = (l, checkingUpdate = false) => [
             description: 'Menu item to install driver'
         }),
         click: () => {
-            const driverPath = path.join(resourcePath, 'drivers');
+            const driverPath = linkResources ? linkResources.driversPath() : path.join(resourcePath, 'drivers');
             if ((os.platform() === 'win32') && (os.arch() === 'x64')) {
                 execFile('install_x64.bat', [], {cwd: driverPath});
             } else if ((os.platform() === 'win32') && (os.arch() === 'ia32')) {
@@ -360,16 +412,66 @@ const createWindow = () => {
     }
 
     // start link server
-    const link = new OpenBlockLink(dataPath, path.join(resourcePath, 'tools'));
+    // Updated tools/firmware live outside Data, which is wiped by "clear cache" and app upgrades.
+    let toolsPath = path.join(resourcePath, 'tools');
+    try {
+        linkResources = new LinkResources(resourcePath, path.join(userDataPath, 'LinkResources'));
+        toolsPath = linkResources.prepare();
+    } catch (err) {
+        console.error(`Could not prepare tools/firmware updates, using the installed ones: ${err}`);
+    }
+    const link = new OpenBlockLink(dataPath, toolsPath);
     link.listen();
 
     // start resource server
-    resourceServer = new OpenblockResourceServer(dataPath, path.join(resourcePath, 'external-resources'));
-    resourceServer.listen();
+    // Make sure the user copy of external-resources is complete before the resource server
+    // reads it (see external-resources.js), and rebuild it if the server still fails.
+    userResourcesPath = path.join(dataPath, 'external-resources');
+    const installedResourcesPath = path.join(resourcePath, 'external-resources');
+    try {
+        ensureExternalResources(userResourcesPath, installedResourcesPath);
+    } catch (err) {
+        console.error(`Could not check external resources: ${err}`);
+    }
 
+    const startResourceServer = () => {
+        const server = new OpenblockResourceServer(dataPath, installedResourcesPath);
+        server.listen();
+        return server;
+    };
+    try {
+        resourceServer = startResourceServer();
+    } catch (err) {
+        console.error(`Resource server failed to start, reinstalling external resources: ${err}`);
+        try {
+            reinstallExternalResources(userResourcesPath, installedResourcesPath);
+            resourceServer = startResourceServer();
+        } catch (retryErr) {
+            // Keep the serial link running and tell the user what to do instead of a raw JS error.
+            resourceServer = null;
+            console.error(`Resource server still failed: ${retryErr}`);
+            dialog.showErrorBox('Blockzie Link',
+                'Blockzie Link could not prepare its extension files, so sensor extensions ' +
+                'will not appear.\n\nPlease check that the disk is not full, allow Blockzie Link ' +
+                'in your antivirus, and then restart Blockzie Link.\n\n' +
+                `Details: ${retryErr.message}`);
+        }
+    }
+
+    const wss = new WebSocket.Server({ port: 8765 });
+
+    wss.on('connection', function connection(ws) {
+        const version = app.getVersion();
+        console.log(`React connected to Blockzie Link ${version}`);
+
+        ws.send(JSON.stringify({
+            type: "VERSION",
+            version: version
+        }));
+    });
 
     appTray = new Tray(nativeImage.createFromPath(path.join(__dirname, './icon/BlockzieDesktop.ico')));
-    appTray.setToolTip('Openblock Link');
+    appTray.setToolTip('Blockzie Link');
     appTray.setContextMenu(Menu.buildFromTemplate(makeTrayMenu(locale)));
 
     appTray.on('click', () => {
@@ -398,7 +500,7 @@ if (gotTheLock) {
     });
     app.on('ready', () => {
         createWindow();
-        checkUpdate(false);
+        checkUpdates(false);
     });
 } else {
     app.quit();

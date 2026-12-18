@@ -57,3 +57,7 @@ linux:
 
 deb:
   depends: ["libnotify4", "libxtst6", "libnss3"]
+
+# 7za is run at runtime to unpack tools updates; executables cannot run from inside app.asar.
+asarUnpack:
+  - "node_modules/7zip-bin/**"

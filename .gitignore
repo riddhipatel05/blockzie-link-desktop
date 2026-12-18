@@ -13,3 +13,6 @@ dist/
 
 # Mac
 .DS_Store
+
+# Built drivers archive
+/driver.zip
